@@ -2,3 +2,100 @@
 
 #### Hardware:
 Seeed Studio XIAO ESP32S3 & Wio-SX1262 Meshtastic LoRa Dev Kit
+
+## What this is
+
+Firmware for the ground station side of a rocket flight controller link. It:
+
+- Talks to the Wio-SX1262 radio over SPI, configured to match the flight
+  controller's LoRa link exactly: **915 MHz, SF10, 250 kHz BW, CR 4/8**
+  (constants at the top of `src/lora.rs`).
+- Decodes the 6-byte `TelemetryPacket` downlink
+  (`[flight_state, battery_mv_hi, battery_mv_lo, vbus_mv_hi, vbus_mv_lo, battery_percent_or_0xFF]`)
+  and streams it to your computer.
+- Runs its own Wi-Fi access point (SSID `RocketGS`, see `src/wifi.rs`) so your
+  laptop connects directly to the ground station with no router needed.
+- Exposes a plain TCP socket on port `5005` for a PC-side script: telemetry
+  flows out as CSV lines, and typed commands (`ARM`/`DISARM`/`PING`) go in
+  and get relayed up to the rocket over LoRa.
+
+## ⚠️ Before you fly: the uplink command framing is unverified
+
+The task this was built from gave the **downlink** (`TelemetryPacket`) byte
+layout exactly - that's decoded correctly against the spec. It did **not**
+give an **uplink** (arm/disarm) command format, because that lives in the
+flight controller's firmware repo, which wasn't available here.
+
+`src/packet.rs::Command::encode()` currently sends `[0xC0, code, 0xC0 ^ code]`
+(`code`: 0x00=disarm, 0x01=arm, 0x02=ping) as a placeholder. **You must either
+add a matching decoder to the flight controller firmware, or change these
+three bytes to whatever it already expects**, before an `ARM` command sent
+from the ground station will do anything on the rocket. Don't assume this
+framing is correct for a live arming signal without checking both sides.
+
+Also double check `PREAMBLE_LENGTH` (`src/lora.rs`, currently `8`, a common
+default) against the flight controller's `lora.rs` - everything else
+(frequency/SF/BW/CR) was given explicitly and is hardcoded to match.
+
+## Hardware wiring
+
+The Wio-SX1262-for-XIAO board plugs directly onto the XIAO ESP32S3's castellated
+header, so there's no wiring to do - this table is for reference / in case you
+ever need to rewire it (pins confirmed against Meshtastic's `seeed_xiao_s3`
+board definition, since Seeed doesn't document this for the standalone board):
+
+| Signal                  | XIAO ESP32S3 GPIO |
+|--------------------------|-------------------|
+| SPI SCK                 | GPIO7             |
+| SPI MISO                | GPIO8             |
+| SPI MOSI                | GPIO9             |
+| LoRa NSS (CS)           | GPIO41            |
+| LoRa RESET              | GPIO42            |
+| LoRa BUSY               | GPIO40            |
+| LoRa DIO1 (IRQ)         | GPIO39            |
+| RF front-end enable     | GPIO38            |
+
+The SX1262 also needs its DIO2 wired internally as the RF switch control and
+DIO3 as a 1.8V TCXO supply - both are configured by command in `lora.rs::init`,
+not by GPIO wiring.
+
+## Building
+
+This is a `std` ESP-IDF Rust project (not `no_std`/embassy).
+
+1. Install the `esp` Rust toolchain, `espflash`, and `ldproxy` if you haven't:
+   ```
+   cargo install espflash ldproxy
+   # + the esp-rs toolchain installer (espup), see https://github.com/esp-rs/espup
+   ```
+2. Build (first run also downloads/builds the ESP-IDF SDK itself - this takes
+   a while and needs a few GB of disk and a decent internet connection):
+   ```
+   cargo build --release
+   ```
+3. Flash + monitor over USB:
+   ```
+   cargo run --release
+   ```
+
+## Using it
+
+1. Power the board. It brings up the LoRa radio, starts the `RocketGS`
+   Wi-Fi AP (password `launchpad1`, see `src/wifi.rs` to change), and starts
+   listening on LoRa.
+2. On your computer, join the `RocketGS` Wi-Fi network.
+3. Connect a TCP client to `192.168.71.1:5005` (ESP-IDF's default AP IP).
+   For a quick manual test: `nc 192.168.71.1 5005`.
+4. Every decoded telemetry packet arrives as one CSV line:
+   ```
+   flight_state,battery_mv,vbus_mv,battery_percent
+   ```
+   `battery_percent` is `-1` when the firmware sent the "unknown" sentinel
+   (`0xFF`). `flight_state` is the raw byte from the flight controller's
+   `FlightState` enum - this ground station doesn't know what the numbers
+   mean, only your flight controller firmware does.
+5. Send a command by writing one line, `ARM`, `DISARM`, or `PING`, newline-terminated.
+   It's queued and transmitted over LoRa on the next pass through the main
+   loop (see the warning above about the uplink framing).
+
+Only one TCP client is served at a time; connecting a new one takes over.

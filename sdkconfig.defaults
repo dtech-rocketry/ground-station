@@ -1,0 +1,12 @@
+# Rust often needs a bit of an extra main task stack size compared to C (the default is 3K)
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
+CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=4096
+
+# The TCP/command threads each get their own stack via std::thread::Builder,
+# but keep the default pthread stack reasonable too.
+CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=4096
+
+# We run our own Wi-Fi AP + a TCP server, give LWIP enough sockets/buffers.
+CONFIG_LWIP_MAX_SOCKETS=10

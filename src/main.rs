@@ -1,0 +1,115 @@
+mod lora;
+mod packet;
+mod radio;
+mod tcp_server;
+mod wifi;
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use esp_idf_svc::hal::delay::Ets;
+use esp_idf_svc::hal::gpio::{Pull, PinDriver};
+use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::hal::spi::{SpiConfig, SpiDeviceDriver, SpiDriver, SpiDriverConfig};
+use esp_idf_svc::hal::units::FromValueType;
+use esp_idf_svc::eventloop::EspSystemEventLoop;
+use esp_idf_svc::nvs::EspDefaultNvsPartition;
+
+use packet::{Command, TelemetryPacket};
+use radio::Radio;
+
+fn main() -> anyhow::Result<()> {
+    esp_idf_svc::sys::link_patches();
+    esp_idf_svc::log::EspLogger::initialize_default();
+
+    let peripherals = Peripherals::take()?;
+    let sysloop = EspSystemEventLoop::take()?;
+    let nvs = EspDefaultNvsPartition::take()?;
+
+    // Wio-SX1262 for XIAO ESP32S3 pinout (not documented by Seeed for the
+    // standalone board; confirmed against Meshtastic's seeed_xiao_s3 variant).
+    let sck = peripherals.pins.gpio7;
+    let miso = peripherals.pins.gpio8;
+    let mosi = peripherals.pins.gpio9;
+    let nss = peripherals.pins.gpio41;
+    let reset_pin = peripherals.pins.gpio42;
+    let busy_pin = peripherals.pins.gpio40;
+    let dio1_pin = peripherals.pins.gpio39;
+    let rf_enable_pin = peripherals.pins.gpio38;
+
+    let spi_driver = SpiDriver::new(
+        peripherals.spi2,
+        sck,
+        mosi,
+        Some(miso),
+        &SpiDriverConfig::new(),
+    )?;
+    let spi_device = SpiDeviceDriver::new(
+        spi_driver,
+        Some(nss),
+        &SpiConfig::new().baudrate(2.MHz().into()),
+    )?;
+
+    // BUSY and DIO1 are actively driven push-pull outputs from the SX1262, no pull needed.
+    let busy = PinDriver::input(busy_pin, Pull::Floating)?;
+    let reset = PinDriver::output(reset_pin)?;
+    let dio1 = PinDriver::input(dio1_pin, Pull::Floating)?;
+    let mut rf_enable = PinDriver::output(rf_enable_pin)?;
+    rf_enable.set_high()?; // power the module's RF front end
+
+    let mut radio = Radio::new(spi_device, busy, reset, dio1, Ets);
+    lora::init(&mut radio).map_err(|e| anyhow::anyhow!("LoRa radio init failed: {e:?}"))?;
+    log::info!(
+        "LoRa radio up: {}Hz SF{} BW-code {:#x} CR-code {:#x}",
+        lora::FREQUENCY_HZ,
+        lora::SPREADING_FACTOR,
+        lora::BANDWIDTH_CODE,
+        lora::CODING_RATE_CODE
+    );
+
+    let _wifi = wifi::start_access_point(peripherals.modem, sysloop, nvs)?;
+
+    let (telemetry_tx, telemetry_rx) = mpsc::channel::<String>();
+    let (command_tx, command_rx) = mpsc::channel::<Command>();
+
+    std::thread::Builder::new()
+        .stack_size(8192)
+        .spawn(move || {
+            if let Err(e) = tcp_server::run(telemetry_rx, command_tx) {
+                log::error!("TCP server exited: {e:?}");
+            }
+        })?;
+
+    let mut rx_buf = [0u8; 255];
+    loop {
+        if let Ok(cmd) = command_rx.try_recv() {
+            let frame = cmd.encode();
+            match lora::transmit(&mut radio, &frame) {
+                Ok(true) => log::info!("sent uplink command {cmd:?}"),
+                Ok(false) => log::warn!("uplink command {cmd:?} timed out waiting for TxDone"),
+                Err(e) => log::error!("uplink TX failed: {e:?}"),
+            }
+        }
+
+        match lora::poll_rx(&mut radio, &mut rx_buf) {
+            Ok(Some(len)) => {
+                if let Some(telemetry) = TelemetryPacket::decode(&rx_buf[..len]) {
+                    log::info!(
+                        "telemetry: state={} battery={}mV vbus={}mV pct={:?}",
+                        telemetry.flight_state,
+                        telemetry.battery_mv,
+                        telemetry.vbus_mv,
+                        telemetry.battery_percent
+                    );
+                    let _ = telemetry_tx.send(telemetry.to_csv_line());
+                } else {
+                    log::warn!("dropped {len}-byte packet: not a valid TelemetryPacket");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => log::error!("LoRa RX poll failed: {e:?}"),
+        }
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
