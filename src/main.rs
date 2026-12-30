@@ -5,9 +5,8 @@ mod tcp_server;
 mod wifi;
 
 use std::sync::mpsc;
-use std::time::Duration;
 
-use esp_idf_svc::hal::delay::Ets;
+use esp_idf_svc::hal::delay::{Ets, FreeRtos};
 use esp_idf_svc::hal::gpio::{Pull, PinDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::spi::{SpiConfig, SpiDeviceDriver, SpiDriver, SpiDriverConfig};
@@ -93,14 +92,32 @@ fn main() -> anyhow::Result<()> {
 
         match lora::poll_rx(&mut radio, &mut rx_buf) {
             Ok(Some(len)) => {
-                if let Some(telemetry) = TelemetryPacket::decode(&rx_buf[..len]) {
-                    log::info!(
-                        "telemetry: state={} battery={}mV vbus={}mV pct={:?}",
-                        telemetry.flight_state,
-                        telemetry.battery_mv,
-                        telemetry.vbus_mv,
-                        telemetry.battery_percent
-                    );
+                // Downlink can be either the flight controller's 6-byte binary
+                // TelemetryPacket (Rust firmware) or the Arduino flight
+                // computer's ASCII `FC,...` telemetry line.
+                let decoded = TelemetryPacket::decode(&rx_buf[..len]).map(|t| (t, "binary"));
+                let ascii = TelemetryPacket::decode_ascii_fc(&rx_buf[..len]).map(|t| (t, "ascii"));
+                if let Some((telemetry, kind)) = decoded.or(ascii) {
+                    match telemetry.extras {
+                        Some(x) => log::info!(
+                            "telemetry ({kind}): state={} battery={}mV vbus={}mV pct={:?} alt={:.1}m peak={:.1}m accel={:.2}g t={}s",
+                            telemetry.flight_state,
+                            telemetry.battery_mv,
+                            telemetry.vbus_mv,
+                            telemetry.battery_percent,
+                            x.altitude_m,
+                            x.peak_m,
+                            x.accel_g,
+                            x.uptime_s
+                        ),
+                        None => log::info!(
+                            "telemetry ({kind}): state={} battery={}mV vbus={}mV pct={:?}",
+                            telemetry.flight_state,
+                            telemetry.battery_mv,
+                            telemetry.vbus_mv,
+                            telemetry.battery_percent
+                        ),
+                    }
                     let _ = telemetry_tx.send(telemetry.to_csv_line());
                 } else {
                     log::warn!("dropped {len}-byte packet: not a valid TelemetryPacket");
@@ -110,6 +127,9 @@ fn main() -> anyhow::Result<()> {
             Err(e) => log::error!("LoRa RX poll failed: {e:?}"),
         }
 
-        std::thread::sleep(Duration::from_millis(5));
+        // NOTE: std::thread::sleep() ends up in newlib usleep(), which busy-waits
+        // on ESP-IDF and starves IDLE0 -> task watchdog reset every ~5 s.
+        // FreeRtos::delay_ms() blocks on vTaskDelay() and yields to the scheduler.
+        FreeRtos::delay_ms(5);
     }
 }

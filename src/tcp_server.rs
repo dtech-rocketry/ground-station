@@ -16,6 +16,8 @@ use crate::packet::Command;
 
 pub const PORT: u16 = 5005;
 
+type SharedWriter = Arc<Mutex<Option<Arc<TcpStream>>>>;
+
 /// Runs forever, accepting one client connection at a time.
 ///
 /// `telemetry_rx`: lines produced by the LoRa RX loop, forwarded to whichever
@@ -23,7 +25,7 @@ pub const PORT: u16 = 5005;
 /// `command_tx`: commands parsed from the connected client, forwarded to the
 /// LoRa TX loop.
 pub fn run(telemetry_rx: Receiver<String>, command_tx: Sender<Command>) -> anyhow::Result<()> {
-    let current_writer: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+    let current_writer: SharedWriter = Arc::new(Mutex::new(None));
     spawn_telemetry_forwarder(telemetry_rx, current_writer.clone());
 
     let listener = TcpListener::bind(("0.0.0.0", PORT))?;
@@ -34,8 +36,14 @@ pub fn run(telemetry_rx: Receiver<String>, command_tx: Sender<Command>) -> anyho
         log::info!("ground control connected from {addr}");
         stream.set_nodelay(true).ok();
 
-        *current_writer.lock().unwrap() = stream.try_clone().ok();
-        handle_commands(stream, &command_tx);
+        // NOTE: do NOT use TcpStream::try_clone() here. On ESP-IDF it fails
+        // (`try_clone() -> Err`), which silently left the forwarder without a
+        // writer and the TCP client received nothing. Rust's std implements
+        // Read/Write for `&TcpStream`, so a single socket in an Arc is shared
+        // between the command reader (this thread) and the telemetry forwarder.
+        let stream = Arc::new(stream);
+        *current_writer.lock().unwrap() = Some(stream.clone());
+        handle_commands(&stream, &command_tx);
         *current_writer.lock().unwrap() = None;
 
         log::info!("ground control at {addr} disconnected");
@@ -43,7 +51,7 @@ pub fn run(telemetry_rx: Receiver<String>, command_tx: Sender<Command>) -> anyho
 }
 
 /// Reads commands from the client until it disconnects or the socket errors.
-fn handle_commands(stream: TcpStream, command_tx: &Sender<Command>) {
+fn handle_commands(stream: &TcpStream, command_tx: &Sender<Command>) {
     let reader = BufReader::new(stream);
     for line in reader.lines() {
         let line = match line {
@@ -65,12 +73,14 @@ fn handle_commands(stream: TcpStream, command_tx: &Sender<Command>) {
 
 /// Owns `telemetry_rx` for the life of the program and writes each line to
 /// whatever client is currently connected, if any.
-fn spawn_telemetry_forwarder(telemetry_rx: Receiver<String>, current_writer: Arc<Mutex<Option<TcpStream>>>) {
+fn spawn_telemetry_forwarder(telemetry_rx: Receiver<String>, current_writer: SharedWriter) {
     thread::spawn(move || {
         for line in telemetry_rx.iter() {
             let mut guard = current_writer.lock().unwrap();
-            if let Some(stream) = guard.as_mut() {
-                if stream.write_all(line.as_bytes()).is_err() {
+            if let Some(stream) = guard.as_ref() {
+                let mut sock: &TcpStream = stream.as_ref();
+                if let Err(e) = sock.write_all(line.as_bytes()) {
+                    log::warn!("telemetry write to client failed: {e:?}");
                     *guard = None;
                 }
             }

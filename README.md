@@ -8,11 +8,15 @@ Seeed Studio XIAO ESP32S3 & Wio-SX1262 Meshtastic LoRa Dev Kit
 Firmware for the ground station side of a rocket flight controller link. It:
 
 - Talks to the Wio-SX1262 radio over SPI, configured to match the flight
-  controller's LoRa link exactly: **915 MHz, SF10, 250 kHz BW, CR 4/8**
-  (constants at the top of `src/lora.rs`).
+  controller's LoRa link: **915 MHz, SF7, 500 kHz BW, CR 4/8**
+  (constants at the top of `src/lora.rs`, matching
+  `flight-computer-2026-27/src/lora.rs` and the Arduino `FlightComputerSim`
+  sketch - they lose packets silently if SF/BW do not match).
 - Decodes the 6-byte `TelemetryPacket` downlink
   (`[flight_state, battery_mv_hi, battery_mv_lo, vbus_mv_hi, vbus_mv_lo, battery_percent_or_0xFF]`)
-  and streams it to your computer.
+  and also the Arduino flight computer's ASCII downlink
+  (`FC,<STATE>,<SRC>,<accel_g>,<alt_m>,<peak_m>,<vbat_V>,<vbus_V>,<soc>,<uptime_s>`),
+  streaming either one to your computer as the same CSV line.
 - Runs its own Wi-Fi access point (SSID `RocketGS`, see `src/wifi.rs`) so your
   laptop connects directly to the ground station with no router needed.
 - Exposes a plain TCP socket on port `5005` for a PC-side script: telemetry
@@ -59,6 +63,14 @@ The SX1262 also needs its DIO2 wired internally as the RF switch control and
 DIO3 as a 1.8V TCXO supply - both are configured by command in `lora.rs::init`,
 not by GPIO wiring.
 
+The added `.cargo/config.toml` pins the `xtensa-esp32s3-espidf` target, the
+`ldproxy` linker (`cargo install ldproxy --locked`), `build-std` and
+`ESP_IDF_VERSION = "v5.5.5"`. `libc` is pinned to `=0.2.191` in `Cargo.toml`
+because 0.2.192 changed Xtensa `wchar_t` to 2 bytes and trips `esp-idf-sys`'s
+compile-time libc/bindgen check. On Windows keep the project at a short path
+(e.g. `C:\gs`) because `esp-idf-sys` rejects output paths over 88 characters.
+The firmware logs over USB-Serial-JTAG (115200 baud on the XIAO USB port).
+
 ## Building
 
 This is a `std` ESP-IDF Rust project (not `no_std`/embassy).
@@ -88,12 +100,17 @@ This is a `std` ESP-IDF Rust project (not `no_std`/embassy).
    For a quick manual test: `nc 192.168.71.1 5005`.
 4. Every decoded telemetry packet arrives as one CSV line:
    ```
-   flight_state,battery_mv,vbus_mv,battery_percent
+   flight_state,battery_mv,vbus_mv,battery_percent,alt_m,peak_m,accel_g,uptime_s
    ```
-   `battery_percent` is `-1` when the firmware sent the "unknown" sentinel
-   (`0xFF`). `flight_state` is the raw byte from the flight controller's
-   `FlightState` enum - this ground station doesn't know what the numbers
-   mean, only your flight controller firmware does.
+   The first four columns are always present: `battery_percent` is `-1` when the
+   firmware sent the "unknown" sentinel (`0xFF`/`-1`). The last four columns
+   (altitude, peak altitude, vertical acceleration in g with 1 g removed, and
+   flight-computer uptime) are appended when the downlink is the Arduino flight
+   computer's ASCII `FC,...` telemetry; a 6-byte binary packet produces just the
+   first four columns. `flight_state` is the raw byte from the flight
+   controller's `FlightState` enum (`0 IDLE, 1 ARMED, 2 BURN, 3 COAST,
+   4 DESCENT, 5 LANDED`) - this ground station doesn't hardcode the meaning
+   beyond the dashboard's display labels.
 5. Send a command by writing one line, `ARM`, `DISARM`, or `PING`, newline-terminated.
    It's queued and transmitted over LoRa on the next pass through the main
    loop (see the warning above about the uplink framing).

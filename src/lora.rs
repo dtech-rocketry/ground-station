@@ -12,13 +12,16 @@ use embedded_hal::spi::SpiDevice;
 
 /// US915 ISM band, channel used by the flight controller.
 pub const FREQUENCY_HZ: u32 = 915_000_000;
-/// Register value for SF10 (chips/symbol = 2^10).
-pub const SPREADING_FACTOR: u8 = 10;
-/// Register code for 250kHz bandwidth (SX126x datasheet table 13-15).
-pub const BANDWIDTH_CODE: u8 = 0x05;
+/// Spreading factor 7 - matches `flight-computer-2026-27/src/lora.rs`
+/// (`SpreadingFactor::_7`) and the Arduino FlightComputerSim sketch (`LORA_SF 7`).
+pub const SPREADING_FACTOR: u8 = 7;
+/// Register code for 500 kHz bandwidth (SX126x bandwidth table used by
+/// RadioLib 8: 0x04=125 kHz, 0x05=250 kHz, 0x06=500 kHz). Matches the flight
+/// controller's `Bandwidth::_500KHz` / `LORA_BW_KHZ 500`.
+pub const BANDWIDTH_CODE: u8 = 0x06;
 /// Register code for coding rate 4/8 (SX126x datasheet table 13-16).
 pub const CODING_RATE_CODE: u8 = 0x04;
-/// Symbol time = 2^SF/BW = 1024/250000 = 4.096ms, well under the 16.38ms
+/// Symbol time = 2^SF/BW = 128/500000 = 0.256 ms, far below the 16.38 ms
 /// threshold where the datasheet requires low data rate optimization.
 pub const LOW_DATA_RATE_OPTIMIZE: bool = false;
 

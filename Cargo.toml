@@ -22,6 +22,11 @@ log = "0.4"
 anyhow = "1"
 embedded-hal = "1"
 esp-idf-svc = { version = "0.53", features = ["critical-section"] }
+# Pinned: libc 0.2.192 changed xtensa-espidf `wchar_t` to u16, which fails
+# esp-idf-sys 0.38.1's libc/bindgen size check (bindgen emits a 4-byte wchar_t
+# for -target xtensa). 0.2.191 has a 4-byte wchar_t and passes the check.
+# (wchar_t APIs are not used by this firmware.)
+libc = "=0.2.191"
 
 [build-dependencies]
 embuild = "0.33.5"

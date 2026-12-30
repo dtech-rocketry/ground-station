@@ -1,5 +1,18 @@
 //! Wire formats for both directions of the link.
 
+/// Extra fields only present in the Arduino flight computer's ASCII telemetry
+/// (`FC,...`). The 6-byte binary packet from the Rust firmware does not carry
+/// them, so they are `None` for binary packets.
+#[derive(Debug, Clone, Copy)]
+pub struct FlightExtras {
+    pub altitude_m: f32,
+    pub peak_m: f32,
+    /// Vertical acceleration in g, with the 1 g baseline already removed.
+    pub accel_g: f32,
+    /// Flight-computer uptime in seconds.
+    pub uptime_s: u32,
+}
+
 /// Downlink telemetry from the flight controller. Mirrors
 /// `TelemetryPacket::to_bytes()` in the flight controller's firmware exactly:
 /// `[flight_state, battery_mv_hi, battery_mv_lo, vbus_mv_hi, vbus_mv_lo, battery_percent_or_0xFF]`.
@@ -13,6 +26,8 @@ pub struct TelemetryPacket {
     pub vbus_mv: u16,
     /// `None` when the firmware sends the 0xFF "unknown" sentinel.
     pub battery_percent: Option<u8>,
+    /// Optional altitude/accel fields (ASCII telemetry only).
+    pub extras: Option<FlightExtras>,
 }
 
 impl TelemetryPacket {
@@ -28,19 +43,80 @@ impl TelemetryPacket {
             battery_mv: u16::from_be_bytes([bytes[1], bytes[2]]),
             vbus_mv: u16::from_be_bytes([bytes[3], bytes[4]]),
             battery_percent,
+            extras: None,
+        })
+    }
+
+    /// Parses the ASCII telemetry line the Arduino flight computer
+    /// (`FlightComputerSim.ino`) broadcasts over LoRa:
+    /// `FC,<STATE>,<SRC>,<accel_g>,<alt_m>,<peak_m>,<vbat_V>,<vbus_V>,<soc>,<uptime_s>`
+    ///
+    /// Mapped onto the same `TelemetryPacket` fields so the TCP stream has one
+    /// format regardless of which downlink encoding arrived.
+    pub fn decode_ascii_fc(bytes: &[u8]) -> Option<Self> {
+        let text = core::str::from_utf8(bytes).ok()?.trim();
+        let mut fields = text.split(',');
+        if fields.next()? != "FC" {
+            return None;
+        }
+        let state_name = fields.next()?;
+        let _source = fields.next()?;
+        let accel_g: f32 = fields.next()?.parse().ok()?;
+        let altitude_m: f32 = fields.next()?.parse().ok()?;
+        let peak_m: f32 = fields.next()?.parse().ok()?;
+        let vbat_v: f32 = fields.next()?.parse().ok()?;
+        let vbus_v: f32 = fields.next()?.parse().ok()?;
+        let soc: i32 = fields.next()?.parse().ok()?;
+        let uptime_s: u32 = fields.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+
+        let flight_state = match state_name {
+            "IDLE" => 0,
+            "ARMED" => 1,
+            "BURN" => 2,
+            "COAST" => 3,
+            "DESCENT" => 4,
+            "LANDED" => 5,
+            _ => return None,
+        };
+        let battery_percent = if (0..=100).contains(&soc) {
+            Some(soc as u8)
+        } else {
+            None
+        };
+
+        Some(Self {
+            flight_state,
+            battery_mv: (vbat_v * 1000.0).round() as u16,
+            vbus_mv: (vbus_v * 1000.0).round() as u16,
+            battery_percent,
+            extras: Some(FlightExtras {
+                altitude_m,
+                peak_m,
+                accel_g,
+                uptime_s,
+            }),
         })
     }
 
     /// One CSV line (newline-terminated) for the TCP telemetry stream:
-    /// `flight_state,battery_mv,vbus_mv,battery_percent`, -1 when unknown.
+    /// `flight_state,battery_mv,vbus_mv,battery_percent` (-1 when unknown).
+    /// When `extras` are available (ASCII telemetry) four more columns are
+    /// appended: `,alt_m,peak_m,accel_g,uptime_s`.
     pub fn to_csv_line(&self) -> String {
-        format!(
-            "{},{},{},{}\n",
+        let base = format!(
+            "{},{},{},{}",
             self.flight_state,
             self.battery_mv,
             self.vbus_mv,
             self.battery_percent.map(i32::from).unwrap_or(-1)
-        )
+        );
+        match self.extras {
+            Some(e) => format!(
+                "{base},{:.2},{:.2},{:.3},{}\n",
+                e.altitude_m, e.peak_m, e.accel_g, e.uptime_s
+            ),
+            None => base + "\n",
+        }
     }
 }
 
