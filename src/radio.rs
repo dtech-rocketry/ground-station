@@ -271,4 +271,16 @@ where
         self.read_cmd(0x13, &[], &mut resp)?;
         Ok((resp[1], resp[2]))
     }
+
+    /// SX126x GetPacketStatus (0x14) - valid after RxDone for the packet just
+    /// received. Returns `(rssi_dbm, snr_db)`:
+    /// rssiPkt is signed in -0.5 dBm steps, snrPkt is signed in 0.25 dB steps.
+    /// Response: `[status, rssiPkt, snrPkt, signalRssiPkt]`.
+    pub fn get_packet_status(&mut self) -> Result<(f32, f32), RadioError<SpiE, BusyE, ResetE>> {
+        let mut resp = [0u8; 4];
+        self.read_cmd(0x14, &[], &mut resp)?;
+        let rssi_dbm = -(resp[1] as i8 as f32) / 2.0;
+        let snr_db = (resp[2] as i8 as f32) / 4.0;
+        Ok((rssi_dbm, snr_db))
+    }
 }

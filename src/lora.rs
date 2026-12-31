@@ -44,9 +44,18 @@ const RAMP_40US: u8 = 0x02;
 const TX_BASE_ADDR: u8 = 0x00;
 const RX_BASE_ADDR: u8 = 0x80;
 
-/// TelemetryPacket downlink is fixed at 6 bytes (see `packet.rs`); the uplink
-/// command packet is 3 bytes. Cap payload length at the larger of the two.
-pub const MAX_PAYLOAD_LEN: u8 = 32;
+/// Downlink payloads: 6-byte binary TelemetryPacket, the short ASCII line
+/// (~50 bytes) or the extended ASCII line with live sensor data (~140 bytes).
+/// The SX1262 explicit-header payload-length field accepts up to 255 bytes.
+pub const MAX_PAYLOAD_LEN: u8 = 255;
+
+/// One received packet plus the link metrics reported by the SX1262.
+#[derive(Debug, Clone, Copy)]
+pub struct RxPacket {
+    pub len: usize,
+    pub rssi_dbm: f32,
+    pub snr_db: f32,
+}
 
 pub type LoraResult<SpiE, BusyE, ResetE, T> = Result<T, crate::radio::RadioError<SpiE, BusyE, ResetE>>;
 
@@ -127,7 +136,7 @@ where
 pub fn poll_rx<SPI, BUSY, RESET, DIO1, DELAY, SpiE, BusyE, ResetE>(
     radio: &mut Radio<SPI, BUSY, RESET, DIO1, DELAY>,
     out: &mut [u8; 255],
-) -> LoraResult<SpiE, BusyE, ResetE, Option<usize>>
+) -> LoraResult<SpiE, BusyE, ResetE, Option<RxPacket>>
 where
     SPI: SpiDevice<Error = SpiE>,
     BUSY: InputPin<Error = BusyE>,
@@ -150,8 +159,11 @@ where
         let (len, offset) = radio.get_rx_buffer_status()?;
         let len = len as usize;
         radio.read_buffer(offset, &mut out[..len])?;
+        // RSSI/SNR are only valid while the packet is still latched, i.e.
+        // before enter_rx() starts the next reception.
+        let (rssi_dbm, snr_db) = radio.get_packet_status().unwrap_or((0.0, 0.0));
         enter_rx(radio)?;
-        return Ok(Some(len));
+        return Ok(Some(RxPacket { len, rssi_dbm, snr_db }));
     }
 
     // TIMEOUT or anything else: just go back to listening.

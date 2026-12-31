@@ -98,19 +98,30 @@ This is a `std` ESP-IDF Rust project (not `no_std`/embassy).
 2. On your computer, join the `RocketGS` Wi-Fi network.
 3. Connect a TCP client to `192.168.71.1:5005` (ESP-IDF's default AP IP).
    For a quick manual test: `nc 192.168.71.1 5005`.
-4. Every decoded telemetry packet arrives as one CSV line:
+4. Every decoded telemetry packet arrives as one CSV line. There are three
+   layouts depending on the downlink, and every line ends with the SX1262
+   link metrics `rssi_dbm,snr_db` measured by this ground station for the
+   packet just received:
    ```
-   flight_state,battery_mv,vbus_mv,battery_percent,alt_m,peak_m,accel_g,uptime_s
+   # 6-byte binary packet (Rust firmware)
+   flight_state,battery_mv,vbus_mv,battery_percent,rssi_dbm,snr_db
+   # short ASCII FC,... line (10 fields after FC) - legacy
+   flight_state,battery_mv,vbus_mv,battery_percent,alt_m,peak_m,accel_g,uptime_s,rssi_dbm,snr_db
+   # extended ASCII FC,... line (26 fields after FC) - current FlightComputerSim
+   flight_state,battery_mv,vbus_mv,battery_percent,alt_m,peak_m,accel_g,uptime_s,
+   baro_m,temp_c,press_hpa,gps_fix,gps_sats,gps_view,lat,lon,gps_alt_m,vsys_mv,
+   imu_ok,bme_ok,pmu_ok,lora_ok,enc_count,motor_on,rssi_dbm,snr_db
    ```
    The first four columns are always present: `battery_percent` is `-1` when the
-   firmware sent the "unknown" sentinel (`0xFF`/`-1`). The last four columns
-   (altitude, peak altitude, vertical acceleration in g with 1 g removed, and
-   flight-computer uptime) are appended when the downlink is the Arduino flight
-   computer's ASCII `FC,...` telemetry; a 6-byte binary packet produces just the
-   first four columns. `flight_state` is the raw byte from the flight
-   controller's `FlightState` enum (`0 IDLE, 1 ARMED, 2 BURN, 3 COAST,
-   4 DESCENT, 5 LANDED`) - this ground station doesn't hardcode the meaning
-   beyond the dashboard's display labels.
+   firmware sent the "unknown" sentinel (`0xFF`/`-1`). The trailing live-sensor
+   block (BME280 barometric altitude/temperature/pressure, NMEA GPS fix /
+   satellites used & in view / lat / lon / MSL altitude, PMU VSYS, sensor-health
+   flags, encoder count, motor state) is appended when the downlink is the
+   extended Arduino `FC,...` telemetry. `rssi_dbm`/`snr_db` come from the SX1262
+   `GetPacketStatus` command (RSSI in -0.5 dBm steps, SNR in 0.25 dB steps).
+   `flight_state` is the raw byte from the flight controller's `FlightState`
+   enum (`0 IDLE, 1 ARMED, 2 BURN, 3 COAST, 4 DESCENT, 5 LANDED`) - this ground
+   station doesn't hardcode the meaning beyond the dashboard's display labels.
 5. Send a command by writing one line, `ARM`, `DISARM`, or `PING`, newline-terminated.
    It's queued and transmitted over LoRa on the next pass through the main
    loop (see the warning above about the uplink framing).

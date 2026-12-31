@@ -14,7 +14,7 @@ use esp_idf_svc::hal::units::FromValueType;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 
-use packet::{Command, TelemetryPacket};
+use packet::{Command, LinkQuality, TelemetryPacket};
 use radio::Radio;
 
 fn main() -> anyhow::Result<()> {
@@ -91,7 +91,12 @@ fn main() -> anyhow::Result<()> {
         }
 
         match lora::poll_rx(&mut radio, &mut rx_buf) {
-            Ok(Some(len)) => {
+            Ok(Some(pkt)) => {
+                let len = pkt.len;
+                let link = LinkQuality {
+                    rssi_dbm: pkt.rssi_dbm,
+                    snr_db: pkt.snr_db,
+                };
                 // Downlink can be either the flight controller's 6-byte binary
                 // TelemetryPacket (Rust firmware) or the Arduino flight
                 // computer's ASCII `FC,...` telemetry line.
@@ -99,26 +104,45 @@ fn main() -> anyhow::Result<()> {
                 let ascii = TelemetryPacket::decode_ascii_fc(&rx_buf[..len]).map(|t| (t, "ascii"));
                 if let Some((telemetry, kind)) = decoded.or(ascii) {
                     match telemetry.extras {
-                        Some(x) => log::info!(
-                            "telemetry ({kind}): state={} battery={}mV vbus={}mV pct={:?} alt={:.1}m peak={:.1}m accel={:.2}g t={}s",
+                        Some(x) => match x.sensors {
+                            Some(s) => log::info!(
+                                "telemetry ({kind}): state={} vbus={}mV alt={:.1}m gps={}/{} sats={} temp={:.1}C press={:.1}hPa rssi={:.1}dBm snr={:.2}dB",
+                                telemetry.flight_state,
+                                telemetry.vbus_mv,
+                                x.altitude_m,
+                                s.gps_fix,
+                                s.gps_sats,
+                                s.gps_view,
+                                s.temp_c,
+                                s.press_hpa,
+                                link.rssi_dbm,
+                                link.snr_db
+                            ),
+                            None => log::info!(
+                                "telemetry ({kind}): state={} battery={}mV vbus={}mV pct={:?} alt={:.1}m peak={:.1}m accel={:.2}g t={}s rssi={:.1}dBm snr={:.2}dB",
+                                telemetry.flight_state,
+                                telemetry.battery_mv,
+                                telemetry.vbus_mv,
+                                telemetry.battery_percent,
+                                x.altitude_m,
+                                x.peak_m,
+                                x.accel_g,
+                                x.uptime_s,
+                                link.rssi_dbm,
+                                link.snr_db
+                            ),
+                        },
+                        None => log::info!(
+                            "telemetry ({kind}): state={} battery={}mV vbus={}mV pct={:?} rssi={:.1}dBm snr={:.2}dB",
                             telemetry.flight_state,
                             telemetry.battery_mv,
                             telemetry.vbus_mv,
                             telemetry.battery_percent,
-                            x.altitude_m,
-                            x.peak_m,
-                            x.accel_g,
-                            x.uptime_s
-                        ),
-                        None => log::info!(
-                            "telemetry ({kind}): state={} battery={}mV vbus={}mV pct={:?}",
-                            telemetry.flight_state,
-                            telemetry.battery_mv,
-                            telemetry.vbus_mv,
-                            telemetry.battery_percent
+                            link.rssi_dbm,
+                            link.snr_db
                         ),
                     }
-                    let _ = telemetry_tx.send(telemetry.to_csv_line());
+                    let _ = telemetry_tx.send(telemetry.to_csv_line(Some(link)));
                 } else {
                     log::warn!("dropped {len}-byte packet: not a valid TelemetryPacket");
                 }

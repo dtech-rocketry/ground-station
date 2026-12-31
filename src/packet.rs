@@ -1,6 +1,49 @@
 //! Wire formats for both directions of the link.
 
-/// Extra fields only present in the Arduino flight computer's ASCII telemetry
+/// Link metrics reported by the SX1262 for the packet just received.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LinkQuality {
+    /// Received signal strength in dBm (negative, e.g. -72.5).
+    pub rssi_dbm: f32,
+    /// Signal-to-noise ratio in dB (can be negative).
+    pub snr_db: f32,
+}
+
+/// Live sensor values present only in the extended Arduino flight computer
+/// telemetry (`FC,...,baro,temp,press,fix,sats,view,lat,lon,gps_alt,vsys,
+/// imu_ok,bme_ok,pmu_ok,lora_ok,enc_count,motor_on`).
+#[derive(Debug, Clone, Copy)]
+pub struct SensorExtras {
+    /// Barometric altitude above pad in metres (BME280, sampled even in IDLE).
+    pub baro_m: f32,
+    /// BME280 temperature in degrees Celsius.
+    pub temp_c: f32,
+    /// Barometric pressure in hPa.
+    pub press_hpa: f32,
+    /// NMEA GGA fix quality: 0 none, 1 GPS, 2 DGPS, ...
+    pub gps_fix: u8,
+    /// Satellites used in the NMEA solution.
+    pub gps_sats: u8,
+    /// Satellites in view (NMEA GSV).
+    pub gps_view: u8,
+    /// Latitude in decimal degrees (0 when no fix).
+    pub lat: f32,
+    /// Longitude in decimal degrees (0 when no fix).
+    pub lon: f32,
+    /// GPS altitude above mean sea level in metres.
+    pub gps_alt_m: f32,
+    /// PMU system rail voltage in millivolts (VSYS).
+    pub vsys_mv: u16,
+    pub imu_ok: bool,
+    pub bme_ok: bool,
+    pub pmu_ok: bool,
+    pub lora_ok: bool,
+    /// Quadrature encoder count.
+    pub enc_count: i32,
+    pub motor_on: bool,
+}
+
+/// Extra fields present in the Arduino flight computer's ASCII telemetry
 /// (`FC,...`). The 6-byte binary packet from the Rust firmware does not carry
 /// them, so they are `None` for binary packets.
 #[derive(Debug, Clone, Copy)]
@@ -11,6 +54,8 @@ pub struct FlightExtras {
     pub accel_g: f32,
     /// Flight-computer uptime in seconds.
     pub uptime_s: u32,
+    /// Extended live-sensor block (present with the 26-field FC payload).
+    pub sensors: Option<SensorExtras>,
 }
 
 /// Downlink telemetry from the flight controller. Mirrors
@@ -26,8 +71,16 @@ pub struct TelemetryPacket {
     pub vbus_mv: u16,
     /// `None` when the firmware sends the 0xFF "unknown" sentinel.
     pub battery_percent: Option<u8>,
-    /// Optional altitude/accel fields (ASCII telemetry only).
+    /// Optional altitude/accel/sensor fields (ASCII telemetry only).
     pub extras: Option<FlightExtras>,
+}
+
+fn parse_flag(s: &str) -> Option<bool> {
+    match s.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
 }
 
 impl TelemetryPacket {
@@ -48,8 +101,13 @@ impl TelemetryPacket {
     }
 
     /// Parses the ASCII telemetry line the Arduino flight computer
-    /// (`FlightComputerSim.ino`) broadcasts over LoRa:
+    /// (`FlightComputerSim.ino`) broadcasts over LoRa::
+    ///
     /// `FC,<STATE>,<SRC>,<accel_g>,<alt_m>,<peak_m>,<vbat_V>,<vbus_V>,<soc>,<uptime_s>`
+    ///
+    /// optionally followed by the live-sensor extension::
+    ///
+    /// `,<baro_m>,<temp_C>,<press_hPa>,<gps_fix>,<gps_sats>,<gps_view>,<lat>,<lon>,<gps_alt_m>,<vsys_V>,<imu_ok>,<bme_ok>,<pmu_ok>,<lora_ok>,<enc_count>,<motor_on>`
     ///
     /// Mapped onto the same `TelemetryPacket` fields so the TCP stream has one
     /// format regardless of which downlink encoding arrived.
@@ -61,12 +119,12 @@ impl TelemetryPacket {
         }
         let state_name = fields.next()?;
         let _source = fields.next()?;
-        let accel_g: f32 = fields.next()?.parse().ok()?;
-        let altitude_m: f32 = fields.next()?.parse().ok()?;
-        let peak_m: f32 = fields.next()?.parse().ok()?;
-        let vbat_v: f32 = fields.next()?.parse().ok()?;
-        let vbus_v: f32 = fields.next()?.parse().ok()?;
-        let soc: i32 = fields.next()?.parse().ok()?;
+        let accel_g: f32 = fields.next()?.trim().parse().ok()?;
+        let altitude_m: f32 = fields.next()?.trim().parse().ok()?;
+        let peak_m: f32 = fields.next()?.trim().parse().ok()?;
+        let vbat_v: f32 = fields.next()?.trim().parse().ok()?;
+        let vbus_v: f32 = fields.next()?.trim().parse().ok()?;
+        let soc: i32 = fields.next()?.trim().parse().ok()?;
         let uptime_s: u32 = fields.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
 
         let flight_state = match state_name {
@@ -84,6 +142,55 @@ impl TelemetryPacket {
             None
         };
 
+        // Optional live-sensor block: only used when every field is present
+        // and parses (older 10-field payloads simply have `sensors: None`).
+        let s = {
+            let baro_m: Option<f32> = fields.next().and_then(|v| v.trim().parse().ok());
+            let temp_c: Option<f32> = fields.next().and_then(|v| v.trim().parse().ok());
+            let press_hpa: Option<f32> = fields.next().and_then(|v| v.trim().parse().ok());
+            let gps_fix: Option<u8> = fields.next().and_then(|v| v.trim().parse().ok());
+            let gps_sats: Option<u8> = fields.next().and_then(|v| v.trim().parse().ok());
+            let gps_view: Option<u8> = fields.next().and_then(|v| v.trim().parse().ok());
+            let lat: Option<f32> = fields.next().and_then(|v| v.trim().parse().ok());
+            let lon: Option<f32> = fields.next().and_then(|v| v.trim().parse().ok());
+            let gps_alt_m: Option<f32> = fields.next().and_then(|v| v.trim().parse().ok());
+            let vsys_v: Option<f32> = fields.next().and_then(|v| v.trim().parse().ok());
+            let imu_ok: Option<bool> = fields.next().and_then(parse_flag);
+            let bme_ok: Option<bool> = fields.next().and_then(parse_flag);
+            let pmu_ok: Option<bool> = fields.next().and_then(parse_flag);
+            let lora_ok: Option<bool> = fields.next().and_then(parse_flag);
+            let enc_count: Option<i32> = fields.next().and_then(|v| v.trim().parse().ok());
+            let motor_on: Option<bool> = fields.next().and_then(parse_flag);
+            match (
+                baro_m, temp_c, press_hpa, gps_fix, gps_sats, gps_view, lat, lon, gps_alt_m, vsys_v,
+                imu_ok, bme_ok, pmu_ok, lora_ok, enc_count, motor_on,
+            ) {
+                (
+                    Some(baro_m), Some(temp_c), Some(press_hpa), Some(gps_fix), Some(gps_sats),
+                    Some(gps_view), Some(lat), Some(lon), Some(gps_alt_m), Some(vsys_v), Some(imu_ok),
+                    Some(bme_ok), Some(pmu_ok), Some(lora_ok), Some(enc_count), Some(motor_on),
+                ) => Some(SensorExtras {
+                    baro_m,
+                    temp_c,
+                    press_hpa,
+                    gps_fix,
+                    gps_sats,
+                    gps_view,
+                    lat,
+                    lon,
+                    gps_alt_m,
+                    vsys_mv: (vsys_v * 1000.0).round() as u16,
+                    imu_ok,
+                    bme_ok,
+                    pmu_ok,
+                    lora_ok,
+                    enc_count,
+                    motor_on,
+                }),
+                _ => None,
+            }
+        };
+
         Some(Self {
             flight_state,
             battery_mv: (vbat_v * 1000.0).round() as u16,
@@ -94,29 +201,57 @@ impl TelemetryPacket {
                 peak_m,
                 accel_g,
                 uptime_s,
+                sensors: s,
             }),
         })
     }
 
-    /// One CSV line (newline-terminated) for the TCP telemetry stream:
-    /// `flight_state,battery_mv,vbus_mv,battery_percent` (-1 when unknown).
-    /// When `extras` are available (ASCII telemetry) four more columns are
-    /// appended: `,alt_m,peak_m,accel_g,uptime_s`.
-    pub fn to_csv_line(&self) -> String {
-        let base = format!(
+    /// One CSV line (newline-terminated) for the TCP telemetry stream.
+    ///
+    /// Layouts (all end with `,rssi_dbm,snr_db` for the GS link metrics):
+    /// - binary packet: `flight_state,battery_mv,vbus_mv,battery_percent,rssi,snr`
+    /// - short ASCII:   base 4 + `,alt_m,peak_m,accel_g,uptime_s,rssi,snr`
+    /// - extended ASCII: base 4 + 4 core extra fields + 16 live-sensor columns
+    ///   `,baro_m,temp_c,press_hpa,gps_fix,gps_sats,gps_view,lat,lon,gps_alt_m,vsys_mv,imu_ok,bme_ok,pmu_ok,lora_ok,enc_count,motor_on`
+    ///   + `,rssi_dbm,snr_db` (26 columns total)
+    pub fn to_csv_line(&self, link: Option<LinkQuality>) -> String {
+        let mut line = format!(
             "{},{},{},{}",
             self.flight_state,
             self.battery_mv,
             self.vbus_mv,
             self.battery_percent.map(i32::from).unwrap_or(-1)
         );
-        match self.extras {
-            Some(e) => format!(
-                "{base},{:.2},{:.2},{:.3},{}\n",
+        if let Some(e) = self.extras {
+            line.push_str(&format!(
+                ",{:.2},{:.2},{:.3},{}",
                 e.altitude_m, e.peak_m, e.accel_g, e.uptime_s
-            ),
-            None => base + "\n",
+            ));
+            if let Some(s) = e.sensors {
+                line.push_str(&format!(
+                    ",{:.2},{:.2},{:.2},{},{},{},{:.7},{:.7},{:.1},{},{},{},{},{},{},{}",
+                    s.baro_m,
+                    s.temp_c,
+                    s.press_hpa,
+                    s.gps_fix,
+                    s.gps_sats,
+                    s.gps_view,
+                    s.lat,
+                    s.lon,
+                    s.gps_alt_m,
+                    s.vsys_mv,
+                    s.imu_ok as u8,
+                    s.bme_ok as u8,
+                    s.pmu_ok as u8,
+                    s.lora_ok as u8,
+                    s.enc_count,
+                    s.motor_on as u8
+                ));
+            }
         }
+        let l = link.unwrap_or_default();
+        line.push_str(&format!(",{:.1},{:.2}\n", l.rssi_dbm, l.snr_db));
+        line
     }
 }
 
