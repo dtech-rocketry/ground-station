@@ -68,6 +68,21 @@ fn main() -> anyhow::Result<()> {
 
     let _wifi = wifi::start_access_point(peripherals.modem, sysloop, nvs)?;
 
+    // Mirror telemetry CSV lines to the USB-Serial-JTAG port (IDF driver with a
+    // TX ring buffer, non-blocking writes) so the launch laptop can read this
+    // ground station directly over its USB-C cable - the rocket link stays LoRa.
+    let mut usb_cfg = esp_idf_svc::sys::usb_serial_jtag_driver_config_t {
+        tx_buffer_size: 4096,
+        rx_buffer_size: 256,
+    };
+    let usb_telemetry = unsafe {
+        esp_idf_svc::sys::usb_serial_jtag_driver_install(&mut usb_cfg) == esp_idf_svc::sys::ESP_OK
+    };
+    log::info!(
+        "USB telemetry stream: {}",
+        if usb_telemetry { "enabled (COM port, 115200)" } else { "unavailable" }
+    );
+
     let (telemetry_tx, telemetry_rx) = mpsc::channel::<String>();
     let (command_tx, command_rx) = mpsc::channel::<Command>();
 
@@ -142,7 +157,19 @@ fn main() -> anyhow::Result<()> {
                             link.snr_db
                         ),
                     }
-                    let _ = telemetry_tx.send(telemetry.to_csv_line(Some(link)));
+                    let line = telemetry.to_csv_line(Some(link));
+                    if usb_telemetry {
+                        // 0 ticks: never block the LoRa RX loop if nobody is
+                        // draining the USB port (bytes are dropped instead).
+                        unsafe {
+                            esp_idf_svc::sys::usb_serial_jtag_write_bytes(
+                                line.as_ptr() as *const core::ffi::c_void,
+                                line.len(),
+                                0,
+                            );
+                        }
+                    }
+                    let _ = telemetry_tx.send(line);
                 } else {
                     log::warn!("dropped {len}-byte packet: not a valid TelemetryPacket");
                 }

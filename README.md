@@ -98,6 +98,10 @@ This is a `std` ESP-IDF Rust project (not `no_std`/embassy).
 2. On your computer, join the `RocketGS` Wi-Fi network.
 3. Connect a TCP client to `192.168.71.1:5005` (ESP-IDF's default AP IP).
    For a quick manual test: `nc 192.168.71.1 5005`.
+   The identical CSV telemetry lines are also mirrored on the XIAO's USB-C port
+   (USB-Serial-JTAG driver, 115200 8N1, non-blocking writes) so a PC can read
+   the ground station over its USB cable without joining the Wi-Fi AP
+   (`launch-dashboard`'s `dashboard.py --serial COM9` uses this).
 4. Every decoded telemetry packet arrives as one CSV line. There are three
    layouts depending on the downlink, and every line ends with the SX1262
    link metrics `rssi_dbm,snr_db` measured by this ground station for the
