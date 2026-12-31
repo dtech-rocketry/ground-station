@@ -41,6 +41,11 @@ pub struct SensorExtras {
     /// Quadrature encoder count.
     pub enc_count: i32,
     pub motor_on: bool,
+    /// IMU attitude estimate in degrees (body-frame rotations: roll about X,
+    /// pitch about Y, yaw about Z), relative to the boot/pad pose.
+    pub roll_deg: f32,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
 }
 
 /// Extra fields present in the Arduino flight computer's ASCII telemetry
@@ -56,6 +61,72 @@ pub struct FlightExtras {
     pub uptime_s: u32,
     /// Extended live-sensor block (present with the 26-field FC payload).
     pub sensors: Option<SensorExtras>,
+}
+
+/// High-rate compact binary telemetry frame (17 bytes, little-endian) sent by
+/// the Arduino flight computer 50 times per second alongside the 2 Hz ASCII
+/// telemetry::
+///
+/// `[0xFA, 0x57, state, uptime_ms u32, alt_dm i16, peak_dm i16, accel_mg i16,
+///   roll i8, pitch i8, yaw i8, flags]`
+///
+/// `alt_dm` is barometric distance from the pad zero point in 0.1 m steps.
+#[derive(Debug, Clone, Copy)]
+pub struct FastFrame {
+    pub flight_state: u8,
+    pub uptime_ms: u32,
+    pub altitude_m: f32,
+    pub peak_m: f32,
+    pub accel_g: f32,
+    pub roll_deg: i8,
+    pub pitch_deg: i8,
+    pub yaw_deg: i8,
+    pub flags: u8,
+}
+
+pub const FAST_FRAME_LEN: usize = 17;
+
+pub fn decode_fast(bytes: &[u8]) -> Option<FastFrame> {
+    if bytes.len() != FAST_FRAME_LEN || bytes[0] != 0xFA || bytes[1] != 0x57 {
+        return None;
+    }
+    let uptime_ms = u32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+    let alt_dm = i16::from_le_bytes([bytes[7], bytes[8]]);
+    let peak_dm = i16::from_le_bytes([bytes[9], bytes[10]]);
+    let accel_mg = i16::from_le_bytes([bytes[11], bytes[12]]);
+    Some(FastFrame {
+        flight_state: bytes[2],
+        uptime_ms,
+        altitude_m: alt_dm as f32 / 10.0,
+        peak_m: peak_dm as f32 / 10.0,
+        accel_g: accel_mg as f32 / 1000.0,
+        roll_deg: bytes[13] as i8,
+        pitch_deg: bytes[14] as i8,
+        yaw_deg: bytes[15] as i8,
+        flags: bytes[16],
+    })
+}
+
+impl FastFrame {
+    /// High-rate line for the bridge (starts with `$F,`):
+    /// `$F,<uptime_ms>,<state>,<alt_m>,<peak_m>,<accel_g>,<roll>,<pitch>,<yaw>,<rssi_dbm>,<snr_db>,<flags>`
+    pub fn to_line(&self, link: Option<LinkQuality>) -> String {
+        let l = link.unwrap_or_default();
+        format!(
+            "$F,{},{},{:.1},{:.1},{:.3},{},{},{},{:.1},{:.1},{}\n",
+            self.uptime_ms,
+            self.flight_state,
+            self.altitude_m,
+            self.peak_m,
+            self.accel_g,
+            self.roll_deg,
+            self.pitch_deg,
+            self.yaw_deg,
+            l.rssi_dbm,
+            l.snr_db,
+            self.flags
+        )
+    }
 }
 
 /// Downlink telemetry from the flight controller. Mirrors
@@ -161,6 +232,10 @@ impl TelemetryPacket {
             let lora_ok: Option<bool> = fields.next().and_then(parse_flag);
             let enc_count: Option<i32> = fields.next().and_then(|v| v.trim().parse().ok());
             let motor_on: Option<bool> = fields.next().and_then(parse_flag);
+            // Optional attitude block (appended by newer FC firmware).
+            let roll_deg: f32 = fields.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+            let pitch_deg: f32 = fields.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+            let yaw_deg: f32 = fields.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
             match (
                 baro_m, temp_c, press_hpa, gps_fix, gps_sats, gps_view, lat, lon, gps_alt_m, vsys_v,
                 imu_ok, bme_ok, pmu_ok, lora_ok, enc_count, motor_on,
@@ -186,6 +261,9 @@ impl TelemetryPacket {
                     lora_ok,
                     enc_count,
                     motor_on,
+                    roll_deg,
+                    pitch_deg,
+                    yaw_deg,
                 }),
                 _ => None,
             }
@@ -211,9 +289,9 @@ impl TelemetryPacket {
     /// Layouts (all end with `,rssi_dbm,snr_db` for the GS link metrics):
     /// - binary packet: `flight_state,battery_mv,vbus_mv,battery_percent,rssi,snr`
     /// - short ASCII:   base 4 + `,alt_m,peak_m,accel_g,uptime_s,rssi,snr`
-    /// - extended ASCII: base 4 + 4 core extra fields + 16 live-sensor columns
-    ///   `,baro_m,temp_c,press_hpa,gps_fix,gps_sats,gps_view,lat,lon,gps_alt_m,vsys_mv,imu_ok,bme_ok,pmu_ok,lora_ok,enc_count,motor_on`
-    ///   + `,rssi_dbm,snr_db` (26 columns total)
+    /// - extended ASCII: base 4 + 4 core extra fields + 16 live-sensor columns + 3 attitude columns
+    ///   `,baro_m,temp_c,press_hpa,gps_fix,gps_sats,gps_view,lat,lon,gps_alt_m,vsys_mv,imu_ok,bme_ok,pmu_ok,lora_ok,enc_count,motor_on,roll_deg,pitch_deg,yaw_deg`
+    ///   + `,rssi_dbm,snr_db` (29 columns total)
     pub fn to_csv_line(&self, link: Option<LinkQuality>) -> String {
         let mut line = format!(
             "{},{},{},{}",
@@ -229,7 +307,7 @@ impl TelemetryPacket {
             ));
             if let Some(s) = e.sensors {
                 line.push_str(&format!(
-                    ",{:.2},{:.2},{:.2},{},{},{},{:.7},{:.7},{:.1},{},{},{},{},{},{},{}",
+                    ",{:.2},{:.2},{:.2},{},{},{},{:.7},{:.7},{:.1},{},{},{},{},{},{},{},{:.1},{:.1},{:.1}",
                     s.baro_m,
                     s.temp_c,
                     s.press_hpa,
@@ -245,7 +323,10 @@ impl TelemetryPacket {
                     s.pmu_ok as u8,
                     s.lora_ok as u8,
                     s.enc_count,
-                    s.motor_on as u8
+                    s.motor_on as u8,
+                    s.roll_deg,
+                    s.pitch_deg,
+                    s.yaw_deg
                 ));
             }
         }

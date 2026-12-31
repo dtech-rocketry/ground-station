@@ -11,6 +11,10 @@ CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=4096
 # We run our own Wi-Fi AP + a TCP server, give LWIP enough sockets/buffers.
 CONFIG_LWIP_MAX_SOCKETS=10
 
+# 1 kHz FreeRTOS tick so the LoRa RX poll loop can run every 1 ms and keep up
+# with the flight computer's 50 Hz compact binary telemetry frames.
+CONFIG_FREERTOS_HZ=1000
+
 # Logs go to UART0 (GPIO43/44) only. The default USB-Serial-JTAG *secondary*
 # console blocks the logging task once the USB host stops draining the port,
 # which stalled the LoRa RX loop and telemetry forwarding after ~15 s with no

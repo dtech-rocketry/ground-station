@@ -12,16 +12,16 @@ use embedded_hal::spi::SpiDevice;
 
 /// US915 ISM band, channel used by the flight controller.
 pub const FREQUENCY_HZ: u32 = 915_000_000;
-/// Spreading factor 7 - matches `flight-computer-2026-27/src/lora.rs`
-/// (`SpreadingFactor::_7`) and the Arduino FlightComputerSim sketch (`LORA_SF 7`).
-pub const SPREADING_FACTOR: u8 = 7;
+/// Spreading factor 6 - matches `FlightComputerSim` (`LORA_SF 6`): SF6 / 500 kHz /
+/// CR 4/5 is ~3.4x the raw LoRa bitrate of the original SF7 / 4/8 link, fast
+/// enough for the 50 Hz compact binary telemetry frames (~17 bytes).
+pub const SPREADING_FACTOR: u8 = 6;
 /// Register code for 500 kHz bandwidth (SX126x bandwidth table used by
-/// RadioLib 8: 0x04=125 kHz, 0x05=250 kHz, 0x06=500 kHz). Matches the flight
-/// controller's `Bandwidth::_500KHz` / `LORA_BW_KHZ 500`.
+/// RadioLib 8: 0x04=125 kHz, 0x05=250 kHz, 0x06=500 kHz).
 pub const BANDWIDTH_CODE: u8 = 0x06;
-/// Register code for coding rate 4/8 (SX126x datasheet table 13-16).
-pub const CODING_RATE_CODE: u8 = 0x04;
-/// Symbol time = 2^SF/BW = 128/500000 = 0.256 ms, far below the 16.38 ms
+/// Register code for coding rate 4/5 (SX126x datasheet table 13-16).
+pub const CODING_RATE_CODE: u8 = 0x01;
+/// Symbol time = 2^SF/BW = 64/500000 = 0.128 ms, far below the 16.38 ms
 /// threshold where the datasheet requires low data rate optimization.
 pub const LOW_DATA_RATE_OPTIMIZE: bool = false;
 
@@ -36,9 +36,10 @@ pub const HEADER_EXPLICIT: bool = true;
 pub const CRC_ON: bool = true;
 pub const INVERT_IQ: bool = false;
 
-/// TX output power. SX1262 supports -9..+22dBm; +20dBm is close to max
-/// without needing the absolute highest PA duty cycle setting.
-pub const TX_POWER_DBM: i8 = 20;
+/// TX output power: maximum for the SX1262 (+22 dBm, ~158 mW). Matches the
+/// flight computer's LORA_POWER_DBM 22. The PA config below (paDutyCycle 0x04,
+/// hpMax 0x07) is the datasheet's +22 dBm setting.
+pub const TX_POWER_DBM: i8 = 22;
 const RAMP_40US: u8 = 0x02;
 
 const TX_BASE_ADDR: u8 = 0x00;

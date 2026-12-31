@@ -112,12 +112,28 @@ fn main() -> anyhow::Result<()> {
                     rssi_dbm: pkt.rssi_dbm,
                     snr_db: pkt.snr_db,
                 };
-                // Downlink can be either the flight controller's 6-byte binary
-                // TelemetryPacket (Rust firmware) or the Arduino flight
-                // computer's ASCII `FC,...` telemetry line.
-                let decoded = TelemetryPacket::decode(&rx_buf[..len]).map(|t| (t, "binary"));
-                let ascii = TelemetryPacket::decode_ascii_fc(&rx_buf[..len]).map(|t| (t, "ascii"));
-                if let Some((telemetry, kind)) = decoded.or(ascii) {
+                // High-rate 17-byte compact binary frame (50 Hz): forwarded to the
+                // bridge as a compact `$F,...` line; the 2 Hz ASCII telemetry keeps
+                // carrying the full sensor set.
+                if let Some(fast) = packet::decode_fast(&rx_buf[..len]) {
+                    let line = fast.to_line(Some(link));
+                    if usb_telemetry {
+                        unsafe {
+                            esp_idf_svc::sys::usb_serial_jtag_write_bytes(
+                                line.as_ptr() as *const core::ffi::c_void,
+                                line.len(),
+                                0,
+                            );
+                        }
+                    }
+                    let _ = telemetry_tx.send(line);
+                } else {
+                    // Downlink can be either the flight controller's 6-byte binary
+                    // TelemetryPacket (Rust firmware) or the Arduino flight
+                    // computer's ASCII `FC,...` telemetry line.
+                    let decoded = TelemetryPacket::decode(&rx_buf[..len]).map(|t| (t, "binary"));
+                    let ascii = TelemetryPacket::decode_ascii_fc(&rx_buf[..len]).map(|t| (t, "ascii"));
+                    if let Some((telemetry, kind)) = decoded.or(ascii) {
                     match telemetry.extras {
                         Some(x) => match x.sensors {
                             Some(s) => log::info!(
@@ -170,10 +186,11 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     let _ = telemetry_tx.send(line);
-                } else {
-                    log::warn!("dropped {len}-byte packet: not a valid TelemetryPacket");
+                    } else {
+                        log::warn!("dropped {len}-byte packet: not a valid TelemetryPacket");
+                    }
+                    }
                 }
-            }
             Ok(None) => {}
             Err(e) => log::error!("LoRa RX poll failed: {e:?}"),
         }
@@ -181,6 +198,8 @@ fn main() -> anyhow::Result<()> {
         // NOTE: std::thread::sleep() ends up in newlib usleep(), which busy-waits
         // on ESP-IDF and starves IDLE0 -> task watchdog reset every ~5 s.
         // FreeRtos::delay_ms() blocks on vTaskDelay() and yields to the scheduler.
-        FreeRtos::delay_ms(5);
+        // 1 ms poll (CONFIG_FREERTOS_HZ=1000): the FC sends compact frames every
+        // ~20 ms / ASCII every 500 ms, so 1 ms polling never misses a packet.
+        FreeRtos::delay_ms(1);
     }
 }

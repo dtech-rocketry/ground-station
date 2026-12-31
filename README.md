@@ -8,15 +8,18 @@ Seeed Studio XIAO ESP32S3 & Wio-SX1262 Meshtastic LoRa Dev Kit
 Firmware for the ground station side of a rocket flight controller link. It:
 
 - Talks to the Wio-SX1262 radio over SPI, configured to match the flight
-  controller's LoRa link: **915 MHz, SF7, 500 kHz BW, CR 4/8**
-  (constants at the top of `src/lora.rs`, matching
-  `flight-computer-2026-27/src/lora.rs` and the Arduino `FlightComputerSim`
-  sketch - they lose packets silently if SF/BW do not match).
+  controller's LoRa link: **915 MHz, SF6, 500 kHz BW, CR 4/5, +22 dBm**
+  (constants at the top of `src/lora.rs`, matching the Arduino
+  `FlightComputerSim` sketch - they lose packets silently if SF/BW/CR do not
+  match). SF6 / 500 kHz / CR 4/5 is the fastest standard LoRa modulation on the
+  SX1262 and +22 dBm is its maximum TX power; it carries the 50 Hz compact
+  binary telemetry frames with plenty of margin (~3 ms airtime each).
 - Decodes the 6-byte `TelemetryPacket` downlink
-  (`[flight_state, battery_mv_hi, battery_mv_lo, vbus_mv_hi, vbus_mv_lo, battery_percent_or_0xFF]`)
-  and also the Arduino flight computer's ASCII downlink
-  (`FC,<STATE>,<SRC>,<accel_g>,<alt_m>,<peak_m>,<vbat_V>,<vbus_V>,<soc>,<uptime_s>`),
-  streaming either one to your computer as the same CSV line.
+  (`[flight_state, battery_mv_hi, battery_mv_lo, vbus_mv_hi, vbus_mv_lo, battery_percent_or_0xFF]`),
+  the Arduino flight computer's full ASCII downlink (29 fields: state, source,
+  accel, distance from pad, peak, battery, 16 live-sensor fields, roll/pitch/yaw),
+  and its 17-byte high-rate binary frame (`0xFA 0x57 …`, 50 Hz), streaming the
+  decoded results to your computer as CSV / `$F` lines.
 - Runs its own Wi-Fi access point (SSID `RocketGS`, see `src/wifi.rs`) so your
   laptop connects directly to the ground station with no router needed.
 - Exposes a plain TCP socket on port `5005` for a PC-side script: telemetry
@@ -111,10 +114,11 @@ This is a `std` ESP-IDF Rust project (not `no_std`/embassy).
    flight_state,battery_mv,vbus_mv,battery_percent,rssi_dbm,snr_db
    # short ASCII FC,... line (10 fields after FC) - legacy
    flight_state,battery_mv,vbus_mv,battery_percent,alt_m,peak_m,accel_g,uptime_s,rssi_dbm,snr_db
-   # extended ASCII FC,... line (26 fields after FC) - current FlightComputerSim
+   # extended ASCII FC,... line (29 fields after FC) - current FlightComputerSim
    flight_state,battery_mv,vbus_mv,battery_percent,alt_m,peak_m,accel_g,uptime_s,
    baro_m,temp_c,press_hpa,gps_fix,gps_sats,gps_view,lat,lon,gps_alt_m,vsys_mv,
-   imu_ok,bme_ok,pmu_ok,lora_ok,enc_count,motor_on,rssi_dbm,snr_db
+   imu_ok,bme_ok,pmu_ok,lora_ok,enc_count,motor_on,roll_deg,pitch_deg,yaw_deg,
+   rssi_dbm,snr_db
    ```
    The first four columns are always present: `battery_percent` is `-1` when the
    firmware sent the "unknown" sentinel (`0xFF`/`-1`). The trailing live-sensor
@@ -126,6 +130,16 @@ This is a `std` ESP-IDF Rust project (not `no_std`/embassy).
    `flight_state` is the raw byte from the flight controller's `FlightState`
    enum (`0 IDLE, 1 ARMED, 2 BURN, 3 COAST, 4 DESCENT, 5 LANDED`) - this ground
    station doesn't hardcode the meaning beyond the dashboard's display labels.
+   `alt_m` is the barometric **distance from the pad zero point** (0 m after the
+   flight computer's `calibrate` / `altitude 0`).
+   ```
+   # high-rate compact binary frame (17 bytes -> $F line, 50 Hz)
+   $F,<uptime_ms>,<state>,<alt_m>,<peak_m>,<accel_g>,<roll>,<pitch>,<yaw>,<rssi_dbm>,<snr_db>,<flags>
+   ```
+   `flags`: bit0 IMU ok, bits1-2 GPS fix, bit4 LoRa ok, bit5 idle. The RX loop
+   polls DIO1 every 1 ms (`CONFIG_FREERTOS_HZ=1000` in `sdkconfig.defaults`) so
+   none of the 50 Hz frames are missed; the 2 Hz ASCII frame keeps carrying the
+   full sensor set.
 5. Send a command by writing one line, `ARM`, `DISARM`, or `PING`, newline-terminated.
    It's queued and transmitted over LoRa on the next pass through the main
    loop (see the warning above about the uplink framing).
