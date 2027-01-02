@@ -58,7 +58,8 @@ pub struct RxPacket {
     pub snr_db: f32,
 }
 
-pub type LoraResult<SpiE, BusyE, ResetE, T> = Result<T, crate::radio::RadioError<SpiE, BusyE, ResetE>>;
+pub type LoraResult<SpiE, BusyE, ResetE, T> =
+    Result<T, crate::radio::RadioError<SpiE, BusyE, ResetE>>;
 
 /// Runs the full SX1262 bring-up sequence: reset, standby, LoRa packet type,
 /// RF frequency, PA/TX params, modulation + packet params matching the
@@ -164,7 +165,11 @@ where
         // before enter_rx() starts the next reception.
         let (rssi_dbm, snr_db) = radio.get_packet_status().unwrap_or((0.0, 0.0));
         enter_rx(radio)?;
-        return Ok(Some(RxPacket { len, rssi_dbm, snr_db }));
+        return Ok(Some(RxPacket {
+            len,
+            rssi_dbm,
+            snr_db,
+        }));
     }
 
     // TIMEOUT or anything else: just go back to listening.
@@ -198,7 +203,8 @@ where
     radio.set_tx(0)?; // no timeout
 
     let mut tx_ok = false;
-    for _ in 0..20_000 {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(80) {
         if radio.dio1.is_high().unwrap_or(false) {
             let status = radio.get_irq_status()?;
             radio.clear_irq_status(status)?;
@@ -207,6 +213,7 @@ where
         }
     }
 
+    radio.set_standby_rc()?;
     // Restore the RX-sized packet params before going back to listening.
     radio.set_packet_params_lora(
         PREAMBLE_LENGTH,

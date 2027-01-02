@@ -145,3 +145,15 @@ This is a `std` ESP-IDF Rust project (not `no_std`/embassy).
    loop (see the warning above about the uplink framing).
 
 Only one TCP client is served at a time; connecting a new one takes over.
+
+## Launch dashboard compatibility
+
+Accept legacy FA 57 and v2 FA 58 packets. Forward $F and $F2 respectively over
+USB Serial/JTAG and TCP. Update the dashboard and receiver before updating
+FlightComputerSim. The relay queues one DZ1Z request until the next beacon.
+Only the dashboard and flight computer have the pairing key. Read the
+telemetry-protocol fast v2 documentation for wire units and acknowledgement codes.
+
+Run the host tests in .github/workflows/verify.yml plus a target release build.
+Bench-test both transports with the motor disconnected before deployment.
+A relay transmission alone does not confirm calibration.

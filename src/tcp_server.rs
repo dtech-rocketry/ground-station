@@ -24,7 +24,11 @@ type SharedWriter = Arc<Mutex<Option<Arc<TcpStream>>>>;
 /// client is currently connected (dropped on the floor if nobody is).
 /// `command_tx`: commands parsed from the connected client, forwarded to the
 /// LoRa TX loop.
-pub fn run(telemetry_rx: Receiver<String>, command_tx: Sender<Command>) -> anyhow::Result<()> {
+pub fn run(
+    telemetry_rx: Receiver<String>,
+    command_tx: Sender<Command>,
+    pad_tx: std::sync::mpsc::SyncSender<[u8; 52]>,
+) -> anyhow::Result<()> {
     let current_writer: SharedWriter = Arc::new(Mutex::new(None));
     spawn_telemetry_forwarder(telemetry_rx, current_writer.clone());
 
@@ -43,7 +47,7 @@ pub fn run(telemetry_rx: Receiver<String>, command_tx: Sender<Command>) -> anyho
         // between the command reader (this thread) and the telemetry forwarder.
         let stream = Arc::new(stream);
         *current_writer.lock().unwrap() = Some(stream.clone());
-        handle_commands(&stream, &command_tx);
+        handle_commands(&stream, &command_tx, &pad_tx);
         *current_writer.lock().unwrap() = None;
 
         log::info!("ground control at {addr} disconnected");
@@ -51,13 +55,21 @@ pub fn run(telemetry_rx: Receiver<String>, command_tx: Sender<Command>) -> anyho
 }
 
 /// Reads commands from the client until it disconnects or the socket errors.
-fn handle_commands(stream: &TcpStream, command_tx: &Sender<Command>) {
+fn handle_commands(
+    stream: &TcpStream,
+    command_tx: &Sender<Command>,
+    pad_tx: &std::sync::mpsc::SyncSender<[u8; 52]>,
+) {
     let reader = BufReader::new(stream);
     for line in reader.lines() {
         let line = match line {
             Ok(l) => l,
             Err(_) => break,
         };
+        if let Some(frame) = crate::pad::request(line.as_bytes()) {
+            let _ = pad_tx.try_send(frame);
+            continue;
+        }
         match Command::from_str(&line) {
             Some(cmd) => {
                 log::info!("queuing uplink command: {cmd:?}");

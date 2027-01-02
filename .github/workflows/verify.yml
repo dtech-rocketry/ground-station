@@ -1,0 +1,11 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc --edition 2021 --test src/packet.rs -o /tmp/packet && /tmp/packet
+      - run: rustc --edition 2021 --test src/pad.rs -o /tmp/pad && /tmp/pad
