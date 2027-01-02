@@ -63,7 +63,7 @@ pub struct FlightExtras {
     pub sensors: Option<SensorExtras>,
 }
 
-/// High-rate compact binary telemetry frame (17 bytes, little-endian) sent by
+/// High-rate compact binary telemetry frame (17-byte legacy or 22-byte v2, little-endian) sent by
 /// the Arduino flight computer 50 times per second alongside the 2 Hz ASCII
 /// telemetry::
 ///
@@ -78,32 +78,53 @@ pub struct FastFrame {
     pub altitude_m: f32,
     pub peak_m: f32,
     pub accel_g: f32,
-    pub roll_deg: i8,
-    pub pitch_deg: i8,
-    pub yaw_deg: i8,
+    pub sequence: Option<u16>,
+    pub roll_deg: f32,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
     pub flags: u8,
 }
+
+#[path = "wire.rs"]
+mod wire;
 
 pub const FAST_FRAME_LEN: usize = 17;
 
 pub fn decode_fast(bytes: &[u8]) -> Option<FastFrame> {
-    if bytes.len() != FAST_FRAME_LEN || bytes[0] != 0xFA || bytes[1] != 0x57 {
+    let v2 = bytes.len() == wire::SIZE && bytes.starts_with(&wire::MAGIC);
+    if !v2 && (bytes.len() != FAST_FRAME_LEN || !bytes.starts_with(&[0xfa, 0x57])) {
         return None;
     }
-    let uptime_ms = u32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
-    let alt_dm = i16::from_le_bytes([bytes[7], bytes[8]]);
-    let peak_dm = i16::from_le_bytes([bytes[9], bytes[10]]);
-    let accel_mg = i16::from_le_bytes([bytes[11], bytes[12]]);
+    let angle = |i: usize| {
+        if v2 {
+            ({
+                let n = [wire::X, wire::Y, wire::Z][i];
+                i16::from_le_bytes([bytes[n], bytes[n + 1]])
+            }) as f32
+                / 10.0
+        } else {
+            bytes[13 + i] as i8 as f32
+        }
+    };
+    if bytes[wire::STATE] > 5 || (0..3).any(|i| angle(i).abs() > 180.0) {
+        return None;
+    }
+    let uptime_ms = u32::from_le_bytes(bytes[wire::MS..wire::MS + 4].try_into().unwrap());
+    let alt_dm = i16::from_le_bytes(bytes[wire::ALT..wire::ALT + 2].try_into().unwrap());
+    let peak_dm = i16::from_le_bytes(bytes[wire::PEAK..wire::PEAK + 2].try_into().unwrap());
+    let accel_mg = i16::from_le_bytes(bytes[wire::ACCEL..wire::ACCEL + 2].try_into().unwrap());
     Some(FastFrame {
-        flight_state: bytes[2],
+        flight_state: bytes[wire::STATE],
         uptime_ms,
         altitude_m: alt_dm as f32 / 10.0,
         peak_m: peak_dm as f32 / 10.0,
         accel_g: accel_mg as f32 / 1000.0,
-        roll_deg: bytes[13] as i8,
-        pitch_deg: bytes[14] as i8,
-        yaw_deg: bytes[15] as i8,
-        flags: bytes[16],
+        roll_deg: angle(0),
+        pitch_deg: angle(1),
+        yaw_deg: angle(2),
+        flags: bytes[if v2 { wire::FLAGS } else { 16 }],
+        sequence: v2
+            .then(|| u16::from_le_bytes(bytes[wire::SEQ..wire::SEQ + 2].try_into().unwrap())),
     })
 }
 
@@ -112,6 +133,23 @@ impl FastFrame {
     /// `$F,<uptime_ms>,<state>,<alt_m>,<peak_m>,<accel_g>,<roll>,<pitch>,<yaw>,<rssi_dbm>,<snr_db>,<flags>`
     pub fn to_line(&self, link: Option<LinkQuality>) -> String {
         let l = link.unwrap_or_default();
+        if let Some(seq) = self.sequence {
+            return format!(
+                "$F2,{},{},{:.1},{:.1},{:.3},{:.1},{:.1},{:.1},{:.1},{:.1},{},{}\n",
+                self.uptime_ms,
+                self.flight_state,
+                self.altitude_m,
+                self.peak_m,
+                self.accel_g,
+                self.roll_deg,
+                self.pitch_deg,
+                self.yaw_deg,
+                l.rssi_dbm,
+                l.snr_db,
+                self.flags,
+                seq
+            );
+        }
         format!(
             "$F,{},{},{:.1},{:.1},{:.3},{},{},{},{:.1},{:.1},{}\n",
             self.uptime_ms,
@@ -161,7 +199,11 @@ impl TelemetryPacket {
         if bytes.len() != Self::WIRE_LEN {
             return None;
         }
-        let battery_percent = if bytes[5] == 0xFF { None } else { Some(bytes[5]) };
+        let battery_percent = if bytes[5] == 0xFF {
+            None
+        } else {
+            Some(bytes[5])
+        };
         Some(Self {
             flight_state: bytes[0],
             battery_mv: u16::from_be_bytes([bytes[1], bytes[2]]),
@@ -196,7 +238,10 @@ impl TelemetryPacket {
         let vbat_v: f32 = fields.next()?.trim().parse().ok()?;
         let vbus_v: f32 = fields.next()?.trim().parse().ok()?;
         let soc: i32 = fields.next()?.trim().parse().ok()?;
-        let uptime_s: u32 = fields.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let uptime_s: u32 = fields
+            .next()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
 
         let flight_state = match state_name {
             "IDLE" => 0,
@@ -233,17 +278,39 @@ impl TelemetryPacket {
             let enc_count: Option<i32> = fields.next().and_then(|v| v.trim().parse().ok());
             let motor_on: Option<bool> = fields.next().and_then(parse_flag);
             // Optional attitude block (appended by newer FC firmware).
-            let roll_deg: f32 = fields.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
-            let pitch_deg: f32 = fields.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
-            let yaw_deg: f32 = fields.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+            let roll_deg: f32 = fields
+                .next()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0.0);
+            let pitch_deg: f32 = fields
+                .next()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0.0);
+            let yaw_deg: f32 = fields
+                .next()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0.0);
             match (
-                baro_m, temp_c, press_hpa, gps_fix, gps_sats, gps_view, lat, lon, gps_alt_m, vsys_v,
-                imu_ok, bme_ok, pmu_ok, lora_ok, enc_count, motor_on,
+                baro_m, temp_c, press_hpa, gps_fix, gps_sats, gps_view, lat, lon, gps_alt_m,
+                vsys_v, imu_ok, bme_ok, pmu_ok, lora_ok, enc_count, motor_on,
             ) {
                 (
-                    Some(baro_m), Some(temp_c), Some(press_hpa), Some(gps_fix), Some(gps_sats),
-                    Some(gps_view), Some(lat), Some(lon), Some(gps_alt_m), Some(vsys_v), Some(imu_ok),
-                    Some(bme_ok), Some(pmu_ok), Some(lora_ok), Some(enc_count), Some(motor_on),
+                    Some(baro_m),
+                    Some(temp_c),
+                    Some(press_hpa),
+                    Some(gps_fix),
+                    Some(gps_sats),
+                    Some(gps_view),
+                    Some(lat),
+                    Some(lon),
+                    Some(gps_alt_m),
+                    Some(vsys_v),
+                    Some(imu_ok),
+                    Some(bme_ok),
+                    Some(pmu_ok),
+                    Some(lora_ok),
+                    Some(enc_count),
+                    Some(motor_on),
                 ) => Some(SensorExtras {
                     baro_m,
                     temp_c,
@@ -376,4 +443,24 @@ impl Command {
             _ => None,
         }
     }
+}
+
+#[test]
+fn fast_vector() {
+    let mut data = [
+        250, 88, 2, 57, 48, 0, 0, 123, 0, 154, 0, 162, 254, 189, 6, 192, 249, 132, 3, 81, 255, 255,
+    ];
+    assert_eq!(
+        decode_fast(&data).unwrap().to_line(None),
+        "$F2,12345,2,12.3,15.4,-0.350,172.5,-160.0,90.0,0.0,0.0,81,65535\n"
+    );
+    assert!(decode_fast(&data[..21]).is_none());
+    data[2] = 6;
+    assert!(decode_fast(&data).is_none());
+    assert!(
+        decode_fast(&[0xfa, 0x57, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap()
+            .sequence
+            .is_none()
+    );
 }

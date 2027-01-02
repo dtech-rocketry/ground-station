@@ -1,0 +1,25 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc +stable --edition 2021 --test src/packet.rs -o /tmp/packet && /tmp/packet
+      - run: rustc +stable --edition 2021 --test src/pad.rs -o /tmp/pad && /tmp/pad
+  receiver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: esp-rs/xtensa-toolchain@v1.0
+        with:
+          default: true
+          ldproxy: true
+      - run: DARC_BUILD_ID=${GITHUB_SHA:0:12} cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ground-station-elf-${{ github.sha }}
+          path: target/xtensa-esp32s3-espidf/release/ground-station
+          if-no-files-found: error

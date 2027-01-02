@@ -1,17 +1,18 @@
 mod lora;
 mod packet;
+mod pad;
 mod radio;
 mod tcp_server;
 mod wifi;
 
 use std::sync::mpsc;
 
+use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::delay::{Ets, FreeRtos};
-use esp_idf_svc::hal::gpio::{Pull, PinDriver};
+use esp_idf_svc::hal::gpio::{PinDriver, Pull};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::spi::{SpiConfig, SpiDeviceDriver, SpiDriver, SpiDriverConfig};
 use esp_idf_svc::hal::units::FromValueType;
-use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 
 use packet::{Command, LinkQuality, TelemetryPacket};
@@ -80,22 +81,47 @@ fn main() -> anyhow::Result<()> {
     };
     log::info!(
         "USB telemetry stream: {}",
-        if usb_telemetry { "enabled (COM port, 115200)" } else { "unavailable" }
+        if usb_telemetry {
+            "enabled (COM port, 115200)"
+        } else {
+            "unavailable"
+        }
     );
 
     let (telemetry_tx, telemetry_rx) = mpsc::channel::<String>();
+    let (pad_tx, pad_rx) = mpsc::sync_channel::<[u8; 52]>(1);
     let (command_tx, command_rx) = mpsc::channel::<Command>();
 
     std::thread::Builder::new()
         .stack_size(8192)
         .spawn(move || {
-            if let Err(e) = tcp_server::run(telemetry_rx, command_tx) {
+            if let Err(e) = tcp_server::run(telemetry_rx, command_tx, pad_tx) {
                 log::error!("TCP server exited: {e:?}");
             }
         })?;
 
+    let mut pending = None;
+    let mut lines = pad::Lines::default();
     let mut rx_buf = [0u8; 255];
     loop {
+        if let Ok(frame) = pad_rx.try_recv() {
+            pending = Some((std::time::Instant::now(), frame));
+        }
+        if usb_telemetry {
+            let mut input = [0u8; 80];
+            let n = unsafe {
+                esp_idf_svc::sys::usb_serial_jtag_read_bytes(
+                    input.as_mut_ptr() as *mut core::ffi::c_void,
+                    input.len() as u32,
+                    0,
+                )
+            };
+            for b in input.iter().take(n.max(0) as usize) {
+                if let Some(frame) = lines.push(*b) {
+                    pending = Some((std::time::Instant::now(), frame));
+                }
+            }
+        }
         if let Ok(cmd) = command_rx.try_recv() {
             let frame = cmd.encode();
             match lora::transmit(&mut radio, &frame) {
@@ -112,10 +138,33 @@ fn main() -> anyhow::Result<()> {
                     rssi_dbm: pkt.rssi_dbm,
                     snr_db: pkt.snr_db,
                 };
-                // High-rate 17-byte compact binary frame (50 Hz): forwarded to the
+                // High-rate v1/v2 compact binary frame (50 Hz): forwarded to the
                 // bridge as a compact `$F,...` line; the 2 Hz ASCII telemetry keeps
                 // carrying the full sensor set.
-                if let Some(fast) = packet::decode_fast(&rx_buf[..len]) {
+                if let Some(msg) = pad::downlink(&rx_buf[..len]) {
+                    if msg.starts_with("DZ1B") {
+                        if let Some((queued, frame)) = pending.take() {
+                            if queued.elapsed().as_millis() < 1800 {
+                                // Allow the FC to switch from TX to RX.
+                                FreeRtos::delay_ms(4);
+                                if !matches!(lora::transmit(&mut radio, &frame), Ok(true)) {
+                                    log::warn!("Pad uplink TX not confirmed");
+                                }
+                            }
+                        }
+                    }
+                    let line = format!("{msg}\n");
+                    if usb_telemetry {
+                        unsafe {
+                            esp_idf_svc::sys::usb_serial_jtag_write_bytes(
+                                line.as_ptr() as *const core::ffi::c_void,
+                                line.len(),
+                                0,
+                            );
+                        }
+                    }
+                    let _ = telemetry_tx.send(line);
+                } else if let Some(fast) = packet::decode_fast(&rx_buf[..len]) {
                     let line = fast.to_line(Some(link));
                     if usb_telemetry {
                         unsafe {
@@ -132,9 +181,10 @@ fn main() -> anyhow::Result<()> {
                     // TelemetryPacket (Rust firmware) or the Arduino flight
                     // computer's ASCII `FC,...` telemetry line.
                     let decoded = TelemetryPacket::decode(&rx_buf[..len]).map(|t| (t, "binary"));
-                    let ascii = TelemetryPacket::decode_ascii_fc(&rx_buf[..len]).map(|t| (t, "ascii"));
+                    let ascii =
+                        TelemetryPacket::decode_ascii_fc(&rx_buf[..len]).map(|t| (t, "ascii"));
                     if let Some((telemetry, kind)) = decoded.or(ascii) {
-                    match telemetry.extras {
+                        match telemetry.extras {
                         Some(x) => match x.sensors {
                             Some(s) => log::info!(
                                 "telemetry ({kind}): state={} vbus={}mV alt={:.1}m gps={}/{} sats={} temp={:.1}C press={:.1}hPa rssi={:.1}dBm snr={:.2}dB",
@@ -173,24 +223,46 @@ fn main() -> anyhow::Result<()> {
                             link.snr_db
                         ),
                     }
-                    let line = telemetry.to_csv_line(Some(link));
-                    if usb_telemetry {
-                        // 0 ticks: never block the LoRa RX loop if nobody is
-                        // draining the USB port (bytes are dropped instead).
-                        unsafe {
-                            esp_idf_svc::sys::usb_serial_jtag_write_bytes(
-                                line.as_ptr() as *const core::ffi::c_void,
-                                line.len(),
-                                0,
-                            );
+                        let mut line = telemetry.to_csv_line(Some(link));
+                        if let Ok(text) = std::str::from_utf8(&rx_buf[..len]) {
+                            let mut fields = text.split(',');
+                            if fields.next() == Some("FC") {
+                                let mode = match fields.nth(1) {
+                                    Some("SIM") => "SIM",
+                                    Some("LIVE") => "LIVE",
+                                    _ => "UNKNOWN",
+                                };
+                                let fc = fields
+                                    .nth(26)
+                                    .filter(|v| {
+                                        v.starts_with("fc-")
+                                            && v.len() <= 24
+                                            && v.bytes()
+                                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                                    })
+                                    .unwrap_or("unknown");
+                                let build = fields.next().filter(|v| v.len() == 12 && v.bytes().all(|c| c.is_ascii_hexdigit())).unwrap_or("local");
+                                let station = option_env!("DARC_BUILD_ID").unwrap_or("local");
+                                line = format!("$V,gs-2,{fc},{mode},{station},{build}\n{line}");
+                            }
                         }
-                    }
-                    let _ = telemetry_tx.send(line);
+                        if usb_telemetry {
+                            // 0 ticks: never block the LoRa RX loop if nobody is
+                            // draining the USB port (bytes are dropped instead).
+                            unsafe {
+                                esp_idf_svc::sys::usb_serial_jtag_write_bytes(
+                                    line.as_ptr() as *const core::ffi::c_void,
+                                    line.len(),
+                                    0,
+                                );
+                            }
+                        }
+                        let _ = telemetry_tx.send(line);
                     } else {
                         log::warn!("dropped {len}-byte packet: not a valid TelemetryPacket");
                     }
-                    }
                 }
+            }
             Ok(None) => {}
             Err(e) => log::error!("LoRa RX poll failed: {e:?}"),
         }
