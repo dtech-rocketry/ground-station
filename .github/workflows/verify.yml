@@ -17,7 +17,7 @@ jobs:
         with:
           default: true
           ldproxy: true
-      - run: cargo build --release --locked
+      - run: DARC_BUILD_ID=${GITHUB_SHA:0:12} cargo build --release --locked
       - uses: actions/upload-artifact@v4
         with:
           name: ground-station-elf-${{ github.sha }}

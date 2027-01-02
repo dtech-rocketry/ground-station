@@ -169,3 +169,10 @@ authenticate the hardware or uniquely identify the firmware build.
 The CI artifact contains an ESP-IDF ELF named by commit.
 
 Keep src/wire.rs in sync with the generated telemetry-protocol bindings.
+
+## Build IDs
+
+The version line optionally appends the receiver and controller build IDs
+in that order. CI sets DARC_BUILD_ID at compile time. An absent or
+unrecognized ID displays as local. Legacy consumers must ignore additional
+metadata fields or be updated before deploying this receiver.

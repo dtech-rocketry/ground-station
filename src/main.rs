@@ -241,7 +241,9 @@ fn main() -> anyhow::Result<()> {
                                                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                                     })
                                     .unwrap_or("unknown");
-                                line = format!("$V,gs-2,{fc},{mode}\n{line}");
+                                let build = fields.next().filter(|v| v.len() == 12 && v.bytes().all(|c| c.is_ascii_hexdigit())).unwrap_or("local");
+                                let station = option_env!("DARC_BUILD_ID").unwrap_or("local");
+                                line = format!("$V,gs-2,{fc},{mode},{station},{build}\n{line}");
                             }
                         }
                         if usb_telemetry {
