@@ -157,3 +157,15 @@ telemetry-protocol fast v2 documentation for wire units and acknowledgement code
 Run the host tests in .github/workflows/verify.yml plus a target release build.
 Bench-test both transports with the motor disconnected before deployment.
 A relay transmission alone does not confirm calibration.
+
+## Receiver identification
+
+The station prefixes each ASCII sensor line with a separate
+`$V,gs-2,fc-2,LIVE` line. Unknown controller versions are reported as
+`unknown`. The new bridge consumes this information and expires it along
+with the slow sensor cache. Older bridges can ignore the prefix line.
+These identifiers describe compatibility generations. They do not
+authenticate the hardware or uniquely identify the firmware build.
+The CI artifact contains an ESP-IDF ELF named by commit.
+
+Keep src/wire.rs in sync with the generated telemetry-protocol bindings.

@@ -85,29 +85,36 @@ pub struct FastFrame {
     pub flags: u8,
 }
 
+#[path = "wire.rs"]
+mod wire;
+
 pub const FAST_FRAME_LEN: usize = 17;
 
 pub fn decode_fast(bytes: &[u8]) -> Option<FastFrame> {
-    let v2 = bytes.len() == 22 && bytes.starts_with(&[0xfa, 0x58]);
+    let v2 = bytes.len() == wire::SIZE && bytes.starts_with(&wire::MAGIC);
     if !v2 && (bytes.len() != FAST_FRAME_LEN || !bytes.starts_with(&[0xfa, 0x57])) {
         return None;
     }
     let angle = |i: usize| {
         if v2 {
-            i16::from_le_bytes([bytes[13 + 2 * i], bytes[14 + 2 * i]]) as f32 / 10.0
+            ({
+                let n = [wire::X, wire::Y, wire::Z][i];
+                i16::from_le_bytes([bytes[n], bytes[n + 1]])
+            }) as f32
+                / 10.0
         } else {
             bytes[13 + i] as i8 as f32
         }
     };
-    if bytes[2] > 5 || (0..3).any(|i| angle(i).abs() > 180.0) {
+    if bytes[wire::STATE] > 5 || (0..3).any(|i| angle(i).abs() > 180.0) {
         return None;
     }
-    let uptime_ms = u32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
-    let alt_dm = i16::from_le_bytes([bytes[7], bytes[8]]);
-    let peak_dm = i16::from_le_bytes([bytes[9], bytes[10]]);
-    let accel_mg = i16::from_le_bytes([bytes[11], bytes[12]]);
+    let uptime_ms = u32::from_le_bytes(bytes[wire::MS..wire::MS + 4].try_into().unwrap());
+    let alt_dm = i16::from_le_bytes(bytes[wire::ALT..wire::ALT + 2].try_into().unwrap());
+    let peak_dm = i16::from_le_bytes(bytes[wire::PEAK..wire::PEAK + 2].try_into().unwrap());
+    let accel_mg = i16::from_le_bytes(bytes[wire::ACCEL..wire::ACCEL + 2].try_into().unwrap());
     Some(FastFrame {
-        flight_state: bytes[2],
+        flight_state: bytes[wire::STATE],
         uptime_ms,
         altitude_m: alt_dm as f32 / 10.0,
         peak_m: peak_dm as f32 / 10.0,
@@ -115,8 +122,9 @@ pub fn decode_fast(bytes: &[u8]) -> Option<FastFrame> {
         roll_deg: angle(0),
         pitch_deg: angle(1),
         yaw_deg: angle(2),
-        flags: bytes[if v2 { 19 } else { 16 }],
-        sequence: v2.then(|| u16::from_le_bytes([bytes[20], bytes[21]])),
+        flags: bytes[if v2 { wire::FLAGS } else { 16 }],
+        sequence: v2
+            .then(|| u16::from_le_bytes(bytes[wire::SEQ..wire::SEQ + 2].try_into().unwrap())),
     })
 }
 

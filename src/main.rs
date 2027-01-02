@@ -223,7 +223,27 @@ fn main() -> anyhow::Result<()> {
                             link.snr_db
                         ),
                     }
-                        let line = telemetry.to_csv_line(Some(link));
+                        let mut line = telemetry.to_csv_line(Some(link));
+                        if let Ok(text) = std::str::from_utf8(&rx_buf[..len]) {
+                            let mut fields = text.split(',');
+                            if fields.next() == Some("FC") {
+                                let mode = match fields.nth(1) {
+                                    Some("SIM") => "SIM",
+                                    Some("LIVE") => "LIVE",
+                                    _ => "UNKNOWN",
+                                };
+                                let fc = fields
+                                    .nth(26)
+                                    .filter(|v| {
+                                        v.starts_with("fc-")
+                                            && v.len() <= 24
+                                            && v.bytes()
+                                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                                    })
+                                    .unwrap_or("unknown");
+                                line = format!("$V,gs-2,{fc},{mode}\n{line}");
+                            }
+                        }
                         if usb_telemetry {
                             // 0 ticks: never block the LoRa RX loop if nobody is
                             // draining the USB port (bytes are dropped instead).
